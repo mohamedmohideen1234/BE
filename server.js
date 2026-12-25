@@ -1,3 +1,4 @@
+
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
@@ -34,7 +35,7 @@ const MAX_LOGS = 500;
 const VALID_STATUSES = ['Pending', 'Confirmed', 'Completed', 'Rescheduled', 'Cancelled'];
 
 app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 // Serve frontend files (index.html, manifest.json, sw.js, icons) from the project root
 app.use(express.static(__dirname));
@@ -156,6 +157,44 @@ async function sendTelegramMessage(chatId, htmlText) {
   });
 }
 
+async function sendTelegramPhoto(chatId, photo, caption) {
+  if (!TELEGRAM_BOT_TOKEN) {
+    throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+  }
+  const dataUrl = String(photo?.dataUrl || '');
+  const match = dataUrl.match(/^data:([^;,]+)(;charset=[^;,]+)?(;base64)?,(.*)$/s);
+  if (!match) {
+    throw new Error('Invalid image data URL.');
+  }
+  const mimeType = match[1] || 'image/jpeg';
+  const isBase64 = Boolean(match[3]);
+  const rawPayload = match[4] || '';
+  const buffer = isBase64
+    ? Buffer.from(rawPayload, 'base64')
+    : Buffer.from(decodeURIComponent(rawPayload), 'utf8');
+
+  const filename = String(photo?.name || 'upload.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const form = new FormData();
+  form.append('chat_id', chatId);
+  if (caption) form.append('caption', caption);
+
+  // Telegram sendPhoto rejects SVG; send SVG as document, PNG/JPG/WEBP as photo
+  const isSvg = mimeType.includes('svg');
+  const endpoint = isSvg ? 'sendDocument' : 'sendPhoto';
+  const fieldName = isSvg ? 'document' : 'photo';
+  form.append(fieldName, new Blob([buffer], { type: mimeType }), filename);
+
+  const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${endpoint}`, {
+    method: 'POST',
+    body: form
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw new Error(data.description || `Telegram API error on ${endpoint}`);
+  }
+  return data.result;
+}
+
 function formatOrderTelegramMessage(order) {
   const addons = [];
   if (order.xerox?.spiral) addons.push('Spiral Binding');
@@ -207,7 +246,7 @@ function formatOrderTelegramMessage(order) {
   return lines.join('\n');
 }
 
-async function notifyAllParticipantsOfOrder(order) {
+async function notifyAllParticipantsOfOrder(order, photos = []) {
   if (!TELEGRAM_BOT_TOKEN) {
     addLog('WARN', 'TELEGRAM_SKIPPED', `Skipped Telegram alert for #${order.orderId}: TELEGRAM_BOT_TOKEN is not set.`);
     return;
@@ -221,7 +260,16 @@ async function notifyAllParticipantsOfOrder(order) {
 
   const message = formatOrderTelegramMessage(order);
   const results = await Promise.allSettled(
-    participants.map((p) => sendTelegramMessage(p.id, message))
+    participants.map(async (p) => {
+      await sendTelegramMessage(p.id, message);
+      if (Array.isArray(photos) && photos.length > 0) {
+        for (let i = 0; i < photos.length; i++) {
+          const ph = photos[i];
+          const caption = `Order #${order.orderId} — Image ${i + 1}/${photos.length} (${ph.name || 'photo'})`;
+          await sendTelegramPhoto(p.id, ph, caption);
+        }
+      }
+    })
   );
 
   let sentCount = 0;
@@ -390,7 +438,8 @@ app.get('/api/orders', (req, res) => {
 });
 
 app.post('/api/orders', (req, res) => {
-  const { orderId, customer, products, xerox, payment, fees, photosCount } = req.body || {};
+  const { orderId, customer, products, xerox, payment, fees, photosCount, photos } = req.body || {};
+  const safePhotos = Array.isArray(photos) ? photos.filter((p) => p && typeof p.dataUrl === 'string' && p.dataUrl.startsWith('data:image/')) : [];
 
   const customerName = customer && typeof customer.name === 'string' ? customer.name.trim() : '';
   const customerPhone = customer && typeof customer.phone === 'string' ? customer.phone.trim() : '';
@@ -449,7 +498,7 @@ app.post('/api/orders', (req, res) => {
     },
     products: safeProducts,
     xerox: safeXerox,
-    photosCount: Number(photosCount) || 0,
+    photosCount: Number(photosCount) || safePhotos.length,
     payment: {
       method: String(payment?.method || 'UPI').trim(),
       upiRef: String(payment?.upiRef || '').trim(),
@@ -470,7 +519,7 @@ app.post('/api/orders', (req, res) => {
   );
 
   // Send Telegram alert asynchronously without blocking the frontend response
-  notifyAllParticipantsOfOrder(newOrder).catch((err) => {
+  notifyAllParticipantsOfOrder(newOrder, safePhotos).catch((err) => {
     addLog('ERROR', 'TELEGRAM_UNEXPECTED_ERROR', `Failed to dispatch alert #${newOrder.orderId}: ${err.message}`);
   });
 
@@ -957,3 +1006,4 @@ app.listen(PORT, '0.0.0.0', () => {
   addLog('INFO', 'SERVER_STARTED', `Apex Xerox & Print backend running on http://localhost:${PORT} (Admin: /admin)`);
   pollTelegramUpdates();
 });
+
